@@ -1,4 +1,3 @@
-
 <!doctype html>
 <html lang="fr">
 <head>
@@ -115,24 +114,21 @@
   window.addEventListener('resize', resize);
   resize();
 
-  // world coords are 0..100 in both axes (see server)
   function mapX(x) { return (x / 100) * canvas.clientWidth; }
   function mapY(y) { return (y / 100) * canvas.clientHeight; }
 
   let ws = null;
+  let lastHUD = null;
+  let me = null;
 
   const myId = localStorage.getItem('boombastic_userId') || (`u_${Math.random().toString(16).slice(2)}`);
   localStorage.setItem('boombastic_userId', myId);
   const myName = localStorage.getItem('boombastic_userName') || (`Player_${Math.random().toString(16).slice(2,6)}`);
   localStorage.setItem('boombastic_userName', myName);
 
-  const wsUrl = (() => {
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${proto}//${location.host}/?userId=${encodeURIComponent(myId)}&userName=${encodeURIComponent(myName)}`;
-  })();
-
-  let lastHUD = null;
-  let me = null;
+  // Render sert souvent en HTTPS => il faut utiliser WSS
+  const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const wsUrl = `${wsProto}//${location.host}/?userId=${encodeURIComponent(myId)}&userName=${encodeURIComponent(myName)}`;
 
   function setTransmitEnabled() {
     btnTransmit.disabled = !(targetSelect.value && potatoSelect.value);
@@ -171,10 +167,9 @@
     // players
     for (const p of (lastHUD.players || [])) {
       const x = mapX(p.x), y = mapY(p.y);
-
       const isMe = p.id === myId;
-      ctx.fillStyle = isMe ? '#4cc9f0' : (p.alive ? '#90be6d' : '#6d6875');
 
+      ctx.fillStyle = isMe ? '#4cc9f0' : (p.alive ? '#90be6d' : '#6d6875');
       ctx.beginPath(); ctx.arc(x, y, isMe ? 6 : 5, 0, Math.PI*2); ctx.fill();
 
       if (p.alive && p.potatoes && p.potatoes.length) {
@@ -201,7 +196,7 @@
     lastHUD = hud;
 
     stateEl.textContent = hud.state || '—';
-    lobbyRemainingEl.textContent = hud.lobbyRemainingMs ?? hud.lobbyRemaining ?? '—';
+    lobbyRemainingEl.textContent = (hud.lobbyRemainingMs ?? hud.lobbyRemaining ?? '—');
     livingEl.textContent = hud.livingCount ?? '—';
     gameIdEl.textContent = hud.gameId || '—';
 
@@ -225,6 +220,7 @@
     // targets list (other living)
     const livingPlayers = (hud.players || []).filter(p => p.alive && p.id !== myId);
     targetSelect.innerHTML = '';
+
     const opt0 = document.createElement('option');
     opt0.value = '';
     opt0.textContent = livingPlayers.length ? 'Choisir une cible' : 'Aucune cible vivante';
@@ -268,9 +264,8 @@
 
   btnTask.addEventListener('click', () => {
     send('task_accept', { stationId: 'station_1' });
-    // Simulate success: after a short delay, send mission_action ok
+    // Simule un succès mission
     setTimeout(() => {
-      // Server code expects { stationId, actionData:{ok:true} } in wsHandlers
       send('mission_action', { stationId: 'station_1', actionData: { ok: true } });
     }, 800);
   });
@@ -301,18 +296,7 @@
       const msg = JSON.parse(ev.data);
       if (!msg || !msg.event) return;
 
-      if (msg.event === 'connected') {
-        // handshake
-      } else if (msg.event === 'lobby_status') {
-        updateHUD({
-          state: msg.data.state,
-          lobbyRemainingMs: msg.data.lobbyRemainingMs,
-          livingCount: msg.data.connectedPlayers,
-          gameId: '—',
-          boosts: [],
-          players: (lastHUD?.players || [])
-        });
-      } else if (msg.event === 'hud') {
+      if (msg.event === 'hud') {
         updateHUD(msg.data);
       } else if (msg.event === 'game_start') {
         overlayText.textContent = 'Partie démarrée';
