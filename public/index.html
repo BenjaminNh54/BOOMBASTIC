@@ -1,0 +1,336 @@
+
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>BOOMBASTIC — Client WSS Prototype</title>
+  <style>
+    body { margin:0; background:#0b0f14; color:#e8f0ff; font-family: system-ui, Arial; }
+    #wrap { display:flex; height:100vh; }
+    #hud { width:360px; padding:12px; box-sizing:border-box; border-right:1px solid #1e2b3d; overflow:auto; }
+    #canvasWrap { flex:1; position:relative; }
+    canvas { width:100%; height:100%; display:block; background: radial-gradient(circle at 20% 20%, #132033, #070a10); }
+    .row { margin:8px 0; font-size:14px; }
+    .muted { opacity:0.8; }
+    button { padding:10px 12px; cursor:pointer; background:#17304a; color:#e8f0ff; border:1px solid #234a6f; border-radius:8px; }
+    button:disabled { opacity:0.5; cursor:not-allowed; }
+    select { width:100%; padding:8px; background:#0f1622; color:#e8f0ff; border:1px solid #1c2a40; border-radius:8px; }
+    .list { font-size:12px; white-space:pre-wrap; line-height:1.3; background:#0f1622; padding:8px; border:1px solid #1c2a40; border-radius:8px; }
+    hr { border:none; border-top:1px solid #1e2b3d; margin:12px 0; }
+    #overlay { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; pointer-events:none; }
+    #overlay > div { background:rgba(0,0,0,0.45); border:1px solid rgba(255,255,255,0.12); padding:16px 18px; border-radius:12px; }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <div id="hud">
+      <div class="row"><b>BOOMBASTIC</b> <span class="muted">client prototype</span></div>
+
+      <div class="row">State: <span id="state">…</span></div>
+      <div class="row">Lobby: <span id="lobbyRemaining">…</span> ms</div>
+      <div class="row">Alive: <span id="living">…</span></div>
+      <div class="row">GameId: <span id="gameId">—</span></div>
+
+      <hr/>
+
+      <div class="row"><b>Vous</b></div>
+      <div class="list" id="meBox">—</div>
+
+      <div class="row"><b>Patates</b></div>
+      <div class="list" id="potatoInfo">—</div>
+
+      <div class="row"><b>Missions</b></div>
+      <div class="list" id="missionsInfo">—</div>
+
+      <div class="row"><b>Boosts au sol</b></div>
+      <div class="list" id="boostInfo">—</div>
+
+      <hr/>
+
+      <div class="row">
+        <button id="btnReady">Prêt (lobby_ready)</button>
+      </div>
+
+      <div class="row">
+        <button id="btnTask">Accepter une mission (task_accept)</button>
+      </div>
+
+      <div class="row muted" style="font-size:12px;">Transmission : sélectionne une cible + patate, puis clique “Transmettre”.</div>
+
+      <div class="row">
+        <select id="targetSelect"></select>
+      </div>
+
+      <div class="row">
+        <select id="potatoSelect"></select>
+      </div>
+
+      <div class="row">
+        <button id="btnTransmit" disabled>Transmettre</button>
+      </div>
+
+      <div class="row muted" style="font-size:12px;">
+        Déplacement : clic sur la carte (prototype).
+      </div>
+    </div>
+
+    <div id="canvasWrap">
+      <canvas id="c"></canvas>
+      <div id="overlay"><div id="overlayText">Connexion…</div></div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const stateEl = document.getElementById('state');
+  const lobbyRemainingEl = document.getElementById('lobbyRemaining');
+  const livingEl = document.getElementById('living');
+  const gameIdEl = document.getElementById('gameId');
+
+  const meBox = document.getElementById('meBox');
+  const potatoInfoEl = document.getElementById('potatoInfo');
+  const missionsInfoEl = document.getElementById('missionsInfo');
+  const boostInfoEl = document.getElementById('boostInfo');
+
+  const btnReady = document.getElementById('btnReady');
+  const btnTask = document.getElementById('btnTask');
+  const btnTransmit = document.getElementById('btnTransmit');
+
+  const targetSelect = document.getElementById('targetSelect');
+  const potatoSelect = document.getElementById('potatoSelect');
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const overlayText = document.getElementById('overlayText');
+
+  function resize() {
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // world coords are 0..100 in both axes (see server)
+  function mapX(x) { return (x / 100) * canvas.clientWidth; }
+  function mapY(y) { return (y / 100) * canvas.clientHeight; }
+
+  let ws = null;
+
+  const myId = localStorage.getItem('boombastic_userId') || (`u_${Math.random().toString(16).slice(2)}`);
+  localStorage.setItem('boombastic_userId', myId);
+  const myName = localStorage.getItem('boombastic_userName') || (`Player_${Math.random().toString(16).slice(2,6)}`);
+  localStorage.setItem('boombastic_userName', myName);
+
+  const wsUrl = (() => {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${location.host}/?userId=${encodeURIComponent(myId)}&userName=${encodeURIComponent(myName)}`;
+  })();
+
+  let lastHUD = null;
+  let me = null;
+
+  function setTransmitEnabled() {
+    btnTransmit.disabled = !(targetSelect.value && potatoSelect.value);
+  }
+
+  function render() {
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+
+    ctx.clearRect(0, 0, w, h);
+
+    // grid
+    ctx.globalAlpha = 0.25;
+    ctx.strokeStyle = '#28405a';
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 10; i++) {
+      const x = (i/10) * w;
+      const y = (i/10) * h;
+      ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,h); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(w,y); ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+
+    if (!lastHUD) return;
+
+    // boosts
+    for (const b of (lastHUD.boosts || [])) {
+      const x = mapX(b.x), y = mapY(b.y);
+      ctx.fillStyle = '#ffd166';
+      ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#0b0f14';
+      ctx.font = '10px system-ui, Arial';
+      ctx.fillText(b.type || '', x + 6, y + 3);
+    }
+
+    // players
+    for (const p of (lastHUD.players || [])) {
+      const x = mapX(p.x), y = mapY(p.y);
+
+      const isMe = p.id === myId;
+      ctx.fillStyle = isMe ? '#4cc9f0' : (p.alive ? '#90be6d' : '#6d6875');
+
+      ctx.beginPath(); ctx.arc(x, y, isMe ? 6 : 5, 0, Math.PI*2); ctx.fill();
+
+      if (p.alive && p.potatoes && p.potatoes.length) {
+        ctx.fillStyle = '#f72585';
+        ctx.font = '10px system-ui, Arial';
+        ctx.fillText(String(p.potatoes.length), x + 7, y - 7);
+      }
+
+      if (isMe) {
+        ctx.strokeStyle = 'rgba(76,201,240,0.8)';
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(x, y, 10, 0, Math.PI*2); ctx.stroke();
+      }
+    }
+  }
+
+  function loop() {
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  function updateHUD(hud) {
+    lastHUD = hud;
+
+    stateEl.textContent = hud.state || '—';
+    lobbyRemainingEl.textContent = hud.lobbyRemainingMs ?? hud.lobbyRemaining ?? '—';
+    livingEl.textContent = hud.livingCount ?? '—';
+    gameIdEl.textContent = hud.gameId || '—';
+
+    me = (hud.players || []).find(p => p.id === myId) || null;
+
+    const meText = me
+      ? `id: ${me.id}\nuser: ${me.userName}\nalive: ${me.alive}\nmissions: ${me.missionsCompleted}\nbonusStoredSec: ${me.bonusStoredSec}\npotatoes: ${me.potatoes?.length || 0}`
+      : '—';
+    meBox.textContent = meText;
+
+    const potText = me && me.potatoes && me.potatoes.length
+      ? me.potatoes.map(pt => `${pt.potatoId}: ${Math.ceil(pt.timerMsLeft/1000)}s`).join('\n')
+      : '—';
+    potatoInfoEl.textContent = potText;
+
+    missionsInfoEl.textContent = me ? `missionsCompleted: ${me.missionsCompleted}\n` : '—';
+
+    const boosts = hud.boosts || [];
+    boostInfoEl.textContent = boosts.length ? boosts.map(b => `${b.boostId} (${b.type})`).join('\n') : '—';
+
+    // targets list (other living)
+    const livingPlayers = (hud.players || []).filter(p => p.alive && p.id !== myId);
+    targetSelect.innerHTML = '';
+    const opt0 = document.createElement('option');
+    opt0.value = '';
+    opt0.textContent = livingPlayers.length ? 'Choisir une cible' : 'Aucune cible vivante';
+    targetSelect.appendChild(opt0);
+
+    for (const p of livingPlayers) {
+      const opt = document.createElement('option');
+      opt.value = p.id;
+      opt.textContent = `${p.userName} (${p.id})`;
+      targetSelect.appendChild(opt);
+    }
+
+    // potatoes list (owned)
+    potatoSelect.innerHTML = '';
+    const opt1 = document.createElement('option');
+    opt1.value = '';
+    opt1.textContent = (me && me.potatoes && me.potatoes.length) ? 'Choisir une patate' : 'Aucune patate';
+    potatoSelect.appendChild(opt1);
+
+    if (me && me.potatoes) {
+      for (const pt of me.potatoes) {
+        const opt = document.createElement('option');
+        opt.value = pt.potatoId;
+        opt.textContent = `${pt.potatoId} (${Math.ceil(pt.timerMsLeft/1000)}s)`;
+        potatoSelect.appendChild(opt);
+      }
+    }
+
+    setTransmitEnabled();
+  }
+
+  function send(event, data) {
+    if (!ws || ws.readyState !== 1) return;
+    ws.send(JSON.stringify({ event, data }));
+  }
+
+  targetSelect.addEventListener('change', setTransmitEnabled);
+  potatoSelect.addEventListener('change', setTransmitEnabled);
+
+  btnReady.addEventListener('click', () => send('lobby_ready', { ready: true }));
+
+  btnTask.addEventListener('click', () => {
+    send('task_accept', { stationId: 'station_1' });
+    // Simulate success: after a short delay, send mission_action ok
+    setTimeout(() => {
+      // Server code expects { stationId, actionData:{ok:true} } in wsHandlers
+      send('mission_action', { stationId: 'station_1', actionData: { ok: true } });
+    }, 800);
+  });
+
+  btnTransmit.addEventListener('click', () => {
+    const targetPlayerId = targetSelect.value;
+    const potatoId = potatoSelect.value;
+    if (!targetPlayerId || !potatoId) return;
+    send('potato_transmit', { potatoId, targetPlayerId });
+  });
+
+  canvas.addEventListener('click', (e) => {
+    if (!me || !me.alive) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = (e.clientX - rect.left) / rect.width * 100;
+    const y = (e.clientY - rect.top) / rect.height * 100;
+    send('arena_control', { x, y });
+  });
+
+  function connect() {
+    ws = new WebSocket(wsUrl);
+
+    ws.onopen = () => {
+      overlayText.textContent = 'Connecté';
+    };
+
+    ws.onmessage = (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (!msg || !msg.event) return;
+
+      if (msg.event === 'connected') {
+        // handshake
+      } else if (msg.event === 'lobby_status') {
+        updateHUD({
+          state: msg.data.state,
+          lobbyRemainingMs: msg.data.lobbyRemainingMs,
+          livingCount: msg.data.connectedPlayers,
+          gameId: '—',
+          boosts: [],
+          players: (lastHUD?.players || [])
+        });
+      } else if (msg.event === 'hud') {
+        updateHUD(msg.data);
+      } else if (msg.event === 'game_start') {
+        overlayText.textContent = 'Partie démarrée';
+      } else if (msg.event === 'game_end') {
+        overlayText.textContent = msg.data.winner ? `Victoire : ${msg.data.winner.userName}` : 'Game terminée';
+      }
+    };
+
+    ws.onclose = () => {
+      overlayText.textContent = 'Déconnecté… re-connexion';
+      setTimeout(connect, 1000);
+    };
+
+    ws.onerror = () => {};
+  }
+
+  connect();
+})();
+</script>
+</body>
+</html>
